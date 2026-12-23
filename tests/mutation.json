@@ -1,0 +1,1 @@
+{"old":"events.append([\"cleanup\", guard.tag])","new":"pass  # Deliberate fault: omit exceptional cleanup."}
