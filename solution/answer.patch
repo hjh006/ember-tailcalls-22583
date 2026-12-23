@@ -1,0 +1,295 @@
+--- a/engine.py
++++ b/engine.py
+@@ -16,6 +16,10 @@
+ 
+ 
+ class Compiler:
++    def __init__(self, optimize):
++        self.optimize = optimize
++        self.sites = {}
++
+     def function(self, definition):
+         params, body = definition
+         ops = []
+@@ -24,7 +28,7 @@
+             ops.append(instruction)
+             return len(ops) - 1
+ 
+-        def build(expr):
++        def build(expr, context="value"):
+             if type(expr) is int:
+                 emit("INT", expr)
+                 return
+@@ -43,28 +47,31 @@
+                 name, value, inside = args
+                 build(value)
+                 emit("BIND", name)
+-                build(inside)
++                build(inside, context)
+                 emit("LEAVE")
+             elif op == "seq":
+                 for item in args[:-1]:
+                     build(item)
+                     emit("POP")
+-                build(args[-1])
++                build(args[-1], context)
+             elif op == "if":
+                 condition, yes, no = args
+                 build(condition)
+                 branch = emit("IF_ZERO")
+-                build(yes)
++                build(yes, context)
+                 jump = emit("JUMP")
+                 ops[branch] = ("IF_ZERO", len(ops))
+-                build(no)
++                build(no, context)
+                 ops[jump] = ("JUMP", len(ops))
+             elif op == "call":
+                 site, callee, actuals = args
+                 build(callee)
+                 for actual in actuals:
+                     build(actual)
+-                emit("CALL", len(actuals), site)
++                reason = "disabled" if context == "tail" and not self.optimize else context
++                opcode = "TAILCALL" if reason == "tail" else "CALL"
++                self.sites[site] = {"site": site, "op": opcode, "reason": reason}
++                emit(opcode, len(actuals), site)
+             elif op == "emit":
+                 build(args[1])
+                 emit("EMIT", args[0])
+@@ -74,22 +81,22 @@
+             elif op == "ensure":
+                 tag, inside = args
+                 emit("ENSURE", tag)
+-                build(inside)
++                build(inside, "cleanup")
+                 emit("CLEAN")
+             elif op == "catch":
+                 protected, name, handler = args
+                 start = emit("CATCH")
+-                build(protected)
++                build(protected, "handler")
+                 emit("UNCATCH")
+                 jump = emit("JUMP")
+                 ops[start] = ("CATCH", name, len(ops))
+-                build(handler)
++                build(handler, context)
+                 emit("LEAVE")
+                 ops[jump] = ("JUMP", len(ops))
+             else:
+                 raise ValueError(op)
+ 
+-        build(body)
++        build(body, "tail")
+         emit("RETURN")
+         return Code(tuple(params), tuple(ops))
+ 
+@@ -140,7 +147,7 @@
+ 
+ 
+ def run(request):
+-    compiler = Compiler()
++    compiler = Compiler(request.get("optimize", True))
+     functions = {key: Closure(compiler.function(source), None)
+                  for key, source in request["functions"].items()}
+     limit = request.get("limit", 64)
+@@ -148,10 +155,12 @@
+     events = []
+     peak = 1
+     calls = 0
++    tailcalls = 0
+ 
+     def result(status, value):
+         return {"status": status, "value": value, "events": events,
+-                "max_depth": peak, "calls": calls, "tailcalls": 0, "sites": []}
++                "max_depth": peak, "calls": calls, "tailcalls": tailcalls,
++                "sites": [compiler.sites[key] for key in sorted(compiler.sites)]}
+ 
+     while stack:
+         frame = stack[-1]
+@@ -182,6 +191,11 @@
+                 frame.pc = instruction[1]
+         elif op == "JUMP":
+             frame.pc = instruction[1]
++        elif op == "TAILCALL":
++            # No guard owned by this frame may survive a true tail call.
++            assert not frame.guards
++            stack[-1] = frame.prepare_call(instruction[1])
++            tailcalls += 1
+         elif op == "CALL":
+             if len(stack) >= limit:
+                 if not unwind(stack, -9001, events):
+--- /dev/null
++++ b/test.py
+@@ -0,0 +1,136 @@
++"""Black-box tests of the public entry point, using only synthetic programs."""
++
++from copy import deepcopy
++import unittest
++
++from engine import run
++
++
++def var(name):
++    return ["var", name]
++
++
++def call(site, name, *args):
++    return ["call", site, ["fn", name], list(args)]
++
++
++def diagnostic(site, reason):
++    return {"site": site, "reason": reason,
++            "op": "TAILCALL" if reason == "tail" else "CALL"}
++
++
++class TailCalls(unittest.TestCase):
++    def verify(self, request, value, reasons, *, events=(), calls=0, tails=0,
++               depth=1, status="return"):
++        expected = {"status": status, "value": value, "events": list(events),
++                    "calls": calls, "tailcalls": tails, "max_depth": depth,
++                    "sites": [diagnostic(k, reasons[k]) for k in sorted(reasons)]}
++        original = deepcopy(request)
++        self.assertEqual(run(request), expected)
++        self.assertEqual(request, original)
++
++    def test_mutual_recursion_and_parallel_swap_at_full_depth(self):
++        def side(site, target):
++            recur = call(site, target, ["sub", var("n"), 1], var("y"), var("x"))
++            finish = ["add", ["mul", 10, var("x")], var("y")]
++            return [["n", "x", "y"], ["if", var("n"), recur, finish]]
++
++        request = {"limit": 1, "functions": {
++            "main": [[], call("start", "left", 199999, 2, 9)],
++            "left": side("L", "right"), "right": side("R", "left")}}
++        self.verify(request, 92, {"L": "tail", "R": "tail", "start": "tail"},
++                    tails=200000)
++        request["optimize"] = False
++        self.verify(request, -9001, {"L": "disabled", "R": "disabled",
++                                     "start": "disabled"}, status="throw")
++
++    def test_escape_and_parameter_shadowing(self):
++        fn = ["lambda", ["y"], ["add", var("x"), var("y")]]
++        main = ["let", "x", 40, ["let", "y", 100, call("go", "relay", fn, 11)]]
++        relay = [["f", "x"], ["let", "x", -2, ["call", "again", var("f"), [2]]]]
++        request = {"limit": 1, "functions": {"main": [[], main], "relay": relay}}
++        self.verify(request, 42, {"go": "tail", "again": "tail"}, tails=2)
++
++    def test_escaping_throw_reaches_original_caller(self):
++        body = ["let", "x", 8,
++                ["add", 1, ["catch", ["ensure", "outer", call("enter", "f")],
++                            "e", ["add", var("e"), var("x")]]]]
++        f = [[], ["catch", ["throw", 3], "x", call("handoff", "raise", var("x"))]]
++        fail = [["x"], ["ensure", "inner", ["throw", var("x")]]]
++        request = {"limit": 2, "functions": {"main": [[], body], "f": f, "raise": fail}}
++        self.verify(request, 12, {"enter": "cleanup", "handoff": "tail"},
++                    events=[["cleanup", "inner"], ["cleanup", "outer"]],
++                    calls=1, tails=1, depth=2)
++
++    def test_argument_throw_precedes_overflow_and_cancels_call(self):
++        callee = ["seq", ["emit", "callee", 8], ["fn", "three"]]
++        args = [["emit", "arg", 1], ["throw", 33], ["emit", "skip", 3]]
++        body = ["catch", ["call", "multi", callee, args], "e",
++                call("recover", "id", var("e"))]
++        request = {"limit": 1, "functions": {
++            "main": [[], body], "three": [["a", "b", "c"], 0], "id": [["x"], var("x")]}}
++        self.verify(request, 33, {"multi": "handler", "recover": "tail"}, tails=1,
++                    events=[["emit", "callee", 8], ["emit", "arg", 1]])
++
++    def test_non_tail_computation_consumes_depth(self):
++        n = var("n")
++        step = ["add", 1, call("step", "count", ["sub", n, 1])]
++        count = [["n"], ["if", n, step, 0]]
++        request = {"limit": 4, "functions": {"main": [[], call("go", "count", 3)],
++                                               "count": count}}
++        reasons = {"go": "tail", "step": "value"}
++        self.verify(request, 3, reasons, calls=3, tails=1, depth=4)
++        request["limit"] = 3
++        self.verify(request, -9001, reasons, calls=2, tails=1, depth=3, status="throw")
++
++    def test_ordinary_call_returns_and_cleans_once(self):
++        success = ["ensure", "outer",
++                   ["catch", ["ensure", "inner", call("invoke", "seven")],
++                    "e", call("dead", "seven")]]
++        request = {"functions": {"main": [[], success], "seven": [[], 7]}}
++        self.verify(request, 7, {"invoke": "cleanup", "dead": "cleanup"},
++                    events=[["cleanup", "inner"], ["cleanup", "outer"]], calls=1, depth=2)
++
++    def test_lambda_restarts_tail_context_inside_cleanup(self):
++        callee = ["lambda", [], call("forward", "answer")]
++        body = ["ensure", "after", ["call", "protected", callee, []]]
++        request = {"limit": 2, "functions": {"main": [[], body], "answer": [[], 19]}}
++        self.verify(request, 19, {"protected": "cleanup", "forward": "tail"},
++                    calls=1, tails=1, depth=2, events=[["cleanup", "after"]])
++
++    def test_callee_and_arguments_complete_before_replacement(self):
++        maker = [[], ["seq", ["emit", "select", 1], ["lambda", ["x", "y"],
++                      ["sub", var("x"), var("y")]]]]
++        args = [call("first", "five"), ["emit", "second", 2]]
++        main = ["call", "apply", call("choose", "make"), args]
++        request = {"limit": 2, "functions": {"main": [[], main], "make": maker,
++                                               "five": [[], ["emit", "first", 5]]}}
++        self.verify(request, 3, {"apply": "tail", "choose": "value", "first": "value"},
++                    calls=2, tails=1, depth=2, events=[["emit", "select", 1],
++                                                     ["emit", "first", 5],
++                                                     ["emit", "second", 2]])
++
++    def test_static_sites_independent_of_execution_and_previous_requests(self):
++        def one(site):
++            return call(site, "one")
++
++        dispatch = ["call", "dispatch", call("factory", "maker"), [one("arg")]]
++        caught = ["catch", ["ensure", "y", one("wrapped")], "e", one("recover")]
++        guarded = ["ensure", "x", ["catch", one("protected"), "e", one("inside")]]
++        hidden = ["let", "x", one("init"), ["seq", one("middle"), guarded,
++                  ["emit", "trace", one("emit")], ["if", one("check"), dispatch, caught]]]
++        maker = [[], ["seq", ["emit", "unused", 0], ["lambda", ["p"], one("inner")]]]
++        request = {"functions": {"main": [[], 7], "one": [[], 1],
++                                 "never": [[], hidden], "maker": maker}}
++        reasons = {"dispatch": "tail", "factory": "value", "arg": "value",
++                   "wrapped": "cleanup", "recover": "tail", "protected": "handler",
++                   "inside": "cleanup", "init": "value", "middle": "value",
++                   "emit": "value", "check": "value", "inner": "tail"}
++        self.verify(request, 7, reasons)
++        disabled = {k: "disabled" if v == "tail" else v for k, v in reasons.items()}
++        self.verify(dict(request, optimize=False), 7, disabled)
++        self.verify(request, 7, reasons)
++
++
++if __name__ == "__main__":
++    unittest.main()
+--- /dev/null
++++ b/notes.md
+@@ -0,0 +1,32 @@
++# Ember 参考解
++
++## 编译与诊断
++
++编译器按语法树逐个函数生成指令。每个函数和匿名函数单独从 `tail` 开始。一般子表达式求值后还有工作要做，默认使用 `value`。只有分支结果、绑定主体、序列末项和处理体继承父语境。进入受保护区时，`ensure` 和 `catch` 分别把当前语境覆盖为 `cleanup` 与 `handler`。因此嵌套保护优先取内层，内部算术等表达式的操作数仍用 `value`。
++
++编译调用时先编译目标和每个实参，再用该调用自己的语境产生指令和同源诊断。关闭优化只将 `tail` 标为 `disabled`。所有函数及两条分支都会编译，未运行的调用点也能按编号排序列出。每次 `run` 单独持有编译器、栈和计数。
++
++## 帧与异常不变量
++
++- 物理栈从 main 的单帧开始。每个帧分别保存程序计数器、操作数、词法环境和保护记录。运行期由一个循环调度。编译期的语法递归不受动态调用链长度影响。
++- 到达调用指令时，目标与实参均已在原环境中从左到右求完。新帧以闭包捕获的不可变绑定链为起点，按形参扩展，支持参数交换和遮蔽。返回及解开绑定只改变当前帧的引用，已逃逸的闭包仍持有原绑定。全局函数从空环境开始。
++- 普通调用在满栈时沿用语言异常路径传播 -9001，未入栈就不计数。尾调用到达时本帧没有需要执行的清理，也没有生效中的本帧处理器。指令直接替换栈顶，丢弃旧帧的指令位置、临时操作数与局部控制记录。原调用者的返回点和异常保护保持不变。峰值只在成功压栈时更新。
++- 正常离开保护区会弹出对应记录，必要时执行清理。异常传播时按后进先出顺序处理，直到找到处理器或栈空。捕获时先移除处理器，恢复其保存的操作数高度与环境，再绑定异常值。处理体抛出的异常会继续交给更外层。
++
++## 复杂度与兼容
++
++设语法节点数为 N、调用点数为 S。按名称比较和哈希为常数计，编译与静态表占用 O(N) 空间，生成和排序诊断的总时间为 O(N + S log S)。运行时，每次 k 个实参的调用花 O(k + 1) 时间，读取变量按到目标绑定的距离线性查找。异常展开与实际丢弃的栈和记录数量相关。整数运算另计大整数成本。
++
++物理帧数受 limit 限制。每帧的活跃操作数、绑定和保护记录由程序决定。旧帧不会挂在替换后的帧上。固定大小参数且没有额外捕获或输出的尾调用链只需固定控制空间。保留闭包引用的环境及已输出事件仍然占用内存。
++
++## 复跑
++
++在起始工程的副本中替换 `engine.py`，并放入同目录的 `test.py`。Python 3.12 标准库即可运行。
++
++```sh
++python3 -I -B engine.py < sample.json
++python3 -B test_base.py
++python3 -B test.py
++```
++
++基础回归覆盖关闭优化时的调用、溢出与异常。新增测试只调用公开入口，逐字段检查结果，包含深度 1 的 200000 次互递归和交换参数、闭包逃逸、受保护区内的匿名函数、异常跨帧、实参提前抛出、清理顺序、非尾溢出、死分支与关闭优化时的静态记录。
