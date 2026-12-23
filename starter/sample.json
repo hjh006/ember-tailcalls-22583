@@ -1,0 +1,16 @@
+{
+  "functions": {
+    "main": [[], ["call", "start", ["fn", "sum"], [4, 0]]],
+    "sum": [["n", "total"],
+      ["if", ["eq", ["var", "n"], 0],
+        ["emit", "total", ["var", "total"]],
+        ["call", "step", ["fn", "sum"], [
+          ["sub", ["var", "n"], 1],
+          ["add", ["var", "total"], ["var", "n"]]
+        ]]
+      ]
+    ]
+  },
+  "optimize": false,
+  "limit": 6
+}
