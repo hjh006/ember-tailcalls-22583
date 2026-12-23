@@ -1,0 +1,292 @@
+--- a/engine.py
++++ b/engine.py
+@@ -16,6 +16,10 @@
+ 
+ 
+ class Compiler:
++    def __init__(self, optimize=True):
++        self.optimize = optimize
++        self.sites = []
++
+     def function(self, definition):
+         params, body = definition
+         ops = []
+@@ -24,7 +28,9 @@
+             ops.append(instruction)
+             return len(ops) - 1
+ 
+-        def build(expr):
++        def build(expr, context="value"):
++            # Only continuations that return the result directly propagate
++            # context. Ordinary operands always start in value context.
+             if type(expr) is int:
+                 emit("INT", expr)
+                 return
+@@ -43,28 +49,33 @@
+                 name, value, inside = args
+                 build(value)
+                 emit("BIND", name)
+-                build(inside)
++                build(inside, context)
+                 emit("LEAVE")
+             elif op == "seq":
+                 for item in args[:-1]:
+                     build(item)
+                     emit("POP")
+-                build(args[-1])
++                build(args[-1], context)
+             elif op == "if":
+                 condition, yes, no = args
+                 build(condition)
+                 branch = emit("IF_ZERO")
+-                build(yes)
++                build(yes, context)
+                 jump = emit("JUMP")
+                 ops[branch] = ("IF_ZERO", len(ops))
+-                build(no)
++                build(no, context)
+                 ops[jump] = ("JUMP", len(ops))
+             elif op == "call":
+                 site, callee, actuals = args
+                 build(callee)
+                 for actual in actuals:
+                     build(actual)
+-                emit("CALL", len(actuals), site)
++                reason = context
++                if reason == "tail" and not self.optimize:
++                    reason = "disabled"
++                opcode = "TAILCALL" if reason == "tail" else "CALL"
++                emit(opcode, len(actuals), site)
++                self.sites.append({"site": site, "op": opcode, "reason": reason})
+             elif op == "emit":
+                 build(args[1])
+                 emit("EMIT", args[0])
+@@ -74,22 +85,22 @@
+             elif op == "ensure":
+                 tag, inside = args
+                 emit("ENSURE", tag)
+-                build(inside)
++                build(inside, "cleanup")
+                 emit("CLEAN")
+             elif op == "catch":
+                 protected, name, handler = args
+                 start = emit("CATCH")
+-                build(protected)
++                build(protected, "handler")
+                 emit("UNCATCH")
+                 jump = emit("JUMP")
+                 ops[start] = ("CATCH", name, len(ops))
+-                build(handler)
++                build(handler, context)
+                 emit("LEAVE")
+                 ops[jump] = ("JUMP", len(ops))
+             else:
+                 raise ValueError(op)
+ 
+-        build(body)
++        build(body, "tail")
+         emit("RETURN")
+         return Code(tuple(params), tuple(ops))
+ 
+@@ -140,7 +151,7 @@
+ 
+ 
+ def run(request):
+-    compiler = Compiler()
++    compiler = Compiler(request.get("optimize", True))
+     functions = {key: Closure(compiler.function(source), None)
+                  for key, source in request["functions"].items()}
+     limit = request.get("limit", 64)
+@@ -148,10 +159,12 @@
+     events = []
+     peak = 1
+     calls = 0
++    tailcalls = 0
+ 
+     def result(status, value):
+         return {"status": status, "value": value, "events": events,
+-                "max_depth": peak, "calls": calls, "tailcalls": 0, "sites": []}
++                "max_depth": peak, "calls": calls, "tailcalls": tailcalls,
++                "sites": sorted(compiler.sites, key=operator.itemgetter("site"))}
+ 
+     while stack:
+         frame = stack[-1]
+@@ -182,6 +195,11 @@
+                 frame.pc = instruction[1]
+         elif op == "JUMP":
+             frame.pc = instruction[1]
++        elif op == "TAILCALL":
++            # All arguments are ready. No guard can be pending in this frame.
++            # Keep the caller below us, including its handlers and return PC.
++            stack[-1] = frame.prepare_call(instruction[1])
++            tailcalls += 1
+         elif op == "CALL":
+             if len(stack) >= limit:
+                 if not unwind(stack, -9001, events):
+--- /dev/null
++++ b/test.py
+@@ -0,0 +1,133 @@
++"""Extra Ember regressions. Run with python3 -B test.py."""
++
++import unittest
++from copy import deepcopy
++
++from engine import run
++
++
++def call(site, name="f", *args):
++    return ["call", site, ["fn", name], list(args)]
++
++
++def program(body, **functions):
++    return {"functions": {"main": [[], body], **functions}}
++
++
++class TailCalls(unittest.TestCase):
++    def check(self, request, reasons, value, *, status="return", calls=0,
++              tailcalls=0, depth=1, events=()):
++        sites = [{"site": s, "op": "TAILCALL" if r == "tail" else "CALL",
++                  "reason": r} for s, r in sorted(reasons.items())]
++        self.assertEqual(run(request), dict(status=status, value=value,
++                         calls=calls, tailcalls=tailcalls, max_depth=depth,
++                         sites=sites, events=list(events)))
++
++    def test_default_disabled_and_isolation(self):
++        req = dict(program(call("init", "id", 7), id=[["x"], ["var", "x"]]),
++                   limit=1)
++        original = deepcopy(req)
++        self.check(req, {"init": "tail"}, 7, tailcalls=1)
++        self.check(dict(req, optimize=False), {"init": "disabled"},
++                   -9001, status="throw")
++        self.check(program(8), {}, 8)
++        self.check(req, {"init": "tail"}, 7, tailcalls=1)
++        self.assertEqual(req, original)
++
++    def test_dead_sites_and_context_precedence(self):
++        # All these sites are compiled even though main returns immediately.
++        hidden = ["seq", ["emit", "out", call("emit")],
++                  ["throw", call("payload")],
++                  ["ensure", "A", ["catch", call("inner"), "e", call("H")]],
++                  ["catch", ["ensure", "B", call("nested")], "x", call("mid")],
++                  ["let", "x", call("bind"),
++                   ["if", call("cond"),
++                    ["call", "apply", call("F", "maker"), [call("arg")]],
++                    ["catch", call("guard"), "e", call("last")]]]]
++        req = program(["if", 1, 5, call("dead")], f=[[], 0], unused=[[], hidden],
++                      maker=[[], ["fn", "id"]], id=[["z"], ["var", "z"]],
++                      factory=[[], ["ensure", "C", ["lambda", [], call("lambda")]]])
++        reasons = dict.fromkeys(["emit", "payload", "mid", "bind", "cond",
++                                 "F", "arg"], "value")
++        reasons.update(inner="handler", H="cleanup", nested="cleanup", guard="handler")
++        for flag in (True, False):
++            reasons.update(dict.fromkeys(["dead", "apply", "last", "lambda"],
++                                         "tail" if flag else "disabled"))
++            self.check(dict(req, optimize=flag), reasons, 5)
++
++    def test_mutual_recursion_at_one_frame(self):
++        n = ["var", "n"]
++        def step(site, other, done):
++            return [["n"], ["if", n, call(site, other, ["sub", n, 1]), done]]
++        req = program(call("begin", "even", 199999),
++                      even=step("A", "odd", 1), odd=step("B", "even", 0))
++        self.check(dict(req, limit=1), dict.fromkeys(["A", "B", "begin"], "tail"),
++                   0, tailcalls=200000)
++
++    def test_non_tail_recursion_still_overflows(self):
++        n = ["var", "n"]
++        rec = [["n"], ["if", n, ["add", 1, call("grow", "rec", ["sub", n, 1])], 12]]
++        req = program(call("first", "rec", 6), rec=rec)
++        why = {"first": "tail", "grow": "value"}
++        self.check(dict(req, limit=7), why, 18, calls=6, tailcalls=1, depth=7)
++        self.check(dict(req, limit=6), why, -9001, status="throw",
++                   calls=5, tailcalls=1, depth=6)
++
++    def test_simultaneous_arguments_and_order(self):
++        x, y = ["var", "x"], ["var", "y"]
++        forward = [["x", "y"], ["call", "swap",
++                   ["seq", ["emit", "callee", 0], ["fn", "digits"]],
++                   [["emit", "a", y], ["emit", "b", x]]]]
++        digits = [["x", "y"], ["add", ["mul", 10, x], y]]
++        req = program(call("start", "flip", 2, 7), flip=forward, digits=digits)
++        self.check(dict(req, limit=1), {"start": "tail", "swap": "tail"},
++                   72, tailcalls=2, events=[["emit", "callee", 0],
++                                           ["emit", "a", 7], ["emit", "b", 2]])
++
++    def test_closure_crosses_two_replacements(self):
++        # The saved x is still 31 even after two bindings of x have changed.
++        x = ["var", "x"]
++        add = ["lambda", ["y"], ["add", x, ["var", "y"]]]
++        body = ["let", "x", 31, ["let", "saved", add,
++                ["let", "x", 40, call("pass", "apply", ["var", "saved"], 11)]]]
++        apply = [["func", "x"], ["call", "use", ["var", "func"], [x]]]
++        req = program(body, apply=apply)
++        self.check(dict(req, limit=1), {"pass": "tail", "use": "tail"},
++                   42, tailcalls=2)
++
++    def test_aborted_tailcall_never_counted(self):
++        body = ["call", "pending", ["seq", ["emit", "target", 1], ["fn", "sum"]],
++                [["emit", "left", 2], ["ensure", "arg", ["throw", 15]],
++                 ["emit", "never", 3]]]
++        req = program(body, sum=[["a", "b", "c"], 1])
++        self.check(dict(req, limit=1), {"pending": "tail"}, 15, status="throw",
++                   events=[["emit", "target", 1], ["emit", "left", 2],
++                           ["cleanup", "arg"]])
++
++    def test_tail_throw_reaches_outer_frame(self):
++        body = ["let", "x", 5, ["add", 100, ["catch",
++                ["ensure", "outer", ["let", "x", 999, call("enter", "a")]],
++                "err", ["add", ["var", "x"], ["var", "err"]]]]]
++        a = [[], ["catch", ["throw", 7], "err", call("relay", "b", ["var", "err"])]]
++        b = [["x"], ["ensure", "inner", ["throw", ["var", "x"]]]]
++        req = program(body, a=a, b=b)
++        self.check(dict(req, limit=2), {"enter": "cleanup", "relay": "tail"},
++                   112, calls=1, tailcalls=1, depth=2,
++                   events=[["cleanup", "inner"], ["cleanup", "outer"]])
++
++    def test_full_stack_catch_then_tailcall(self):
++        body = ["catch", ["ensure", "done", call("no", "f", ["emit", "arg", 6])],
++                "err", call("yes", "f", ["var", "err"])]
++        req = program(body, f=[["x"], ["sub", 0, ["var", "x"]]])
++        self.check(dict(req, limit=1), {"no": "cleanup", "yes": "tail"}, 9001,
++                   tailcalls=1, events=[["emit", "arg", 6], ["cleanup", "done"]])
++
++    def test_successful_handler_protected_return(self):
++        body = ["ensure", "done", ["catch", call("enter", "a"), "e", ["throw", 0]]]
++        req = program(body, a=[[], call("step", "b")], b=[[], 12])
++        self.check(dict(req, limit=2), {"enter": "handler", "step": "tail"}, 12,
++                   calls=1, tailcalls=1, depth=2, events=[["cleanup", "done"]])
++
++
++if __name__ == "__main__":
++    unittest.main()
+--- /dev/null
++++ b/notes.md
+@@ -0,0 +1,28 @@
++# Ember 尾调用实现
++
++## 使用与复测
++
++将这三个文件放到起始工程根目录，保留原有 `sample.json` 和 `test_base.py`。仅依赖 Python 3.12 标准库。
++
++```sh
++python3 -B test_base.py
++python3 -B test.py
++python3 -I -B engine.py < sample.json
++```
++
++同样可以通过 `from engine import run` 调用。每个请求各自创建编译器、全局函数表、物理栈和诊断数据。原样例的优化开关为关，结果为 10，峰值 6，普通调用 5 次，尾调用 0 次，两个调用点都为 disabled。将同一请求的 optimize 改成 true、limit 改成 1，结果和事件应保持，峰值改为 1，普通调用 0 次，尾调用 5 次。
++
++## 不变量
++
++- 编译器访问每个函数与 lambda 的完整语法树，包括未执行分支。函数体从 tail 开始。if 分支、let 主体、seq 末项、catch 处理体透传当前语境。ensure 主体和 catch 保护体分别覆盖为 cleanup 和 handler，其他操作数取 value。关闭优化仅把 tail 改为 disabled。诊断记录与指令共享同一次分类，返回时按调用点字符串排序。
++- 只有 tail 可替换栈顶。此时当前帧没有待执行的清理或保护记录，若处于 catch 处理体，本层记录已在异常转移时弹出。剩余词法退出动作可以随旧帧一起丢弃。外层帧的程序计数器、操作数和异常记录不变，故返回与抛出均能沿原有路径继续。
++- 被调闭包和全部实参按顺序求完后才执行调用指令。普通调用在压栈前检查上限，满栈时经同一 unwind 传播 -9001。尾调用用全新帧替换顶层，即使满栈也能执行。两种计数均在成功进入后更新，启动 main 不计。只有压栈会增加峰值。
++- 绑定链不可变。新帧从被调闭包捕获的环境构造形参链，全局函数从空环境开始。旧帧已逃逸的闭包持有原绑定，参数交换与同名遮蔽互不干扰。
++
++## 代价与边界
++
++按语法规模 N、调用点数 S 计，编译时间与字节码空间为 O(N)，静态诊断排序另需 O(S log S) 次字符串比较。编译递归仅随语法深度增长。字节码执行对语言函数调用使用迭代栈，传递 k 个参数耗时 O(k+1)，查名线性扫描绑定链，异常传播按实际释放的记录、帧和临时值计。整数运算成本另随位数增长。
++
++物理帧数受 limit 约束。相同程序在没有持续保留数据的尾调用链中，栈顶只需常数个新旧帧同时存活，控制记录不随替换次数累计。单帧还需保存实际操作数、局部绑定与保护记录。闭包沿用起始实现并捕获整个可见环境，可能延长绑定的存活期。事件、闭包保留的数据和大整数均会额外占用空间。只处理题面定义域内输入，未增加静态类型、参数数量或非法 JSON 的诊断。
++
++新增测试覆盖关闭优化与重复调用隔离、死分支和嵌套分类、20 万次双向尾调用、非尾栈溢出、参数求值顺序、闭包逃逸、异常中断调用、外层清理和捕获、满栈后由处理体执行尾调用，以及正常返回路径。
