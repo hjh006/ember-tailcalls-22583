@@ -1,0 +1,1 @@
+{"core":40,"edge":10,"legacy":5,"base":5,"review":["Q1","Q2","Q3","T1","T2","T3","S","F"],"bands":[0,3,5],"depth":["mutual_10000","closure_throw_10000","non_tail_deep"],"effects":["swap_order","escaped_capture","cleanup_rethrow","cleanup_success","arg_throw"]}
