@@ -1,0 +1,20 @@
+Linux  /  CPython 3.12  /  standard library
+Working directory for the main commands: package root.
+Each exit file captures the previous process status. Empty streams are retained.
+The original reports were moved into evidence/ after verification.
+For a new run, use the commands in README.md and keep this directory unchanged.
+
+python3 -I -B -c 'import platform, sys; print(platform.system(), platform.freedesktop_os_release()["PRETTY_NAME"], platform.machine()); print(platform.python_implementation(), sys.version.split()[0])' > evidence/environment.txt
+python3 verify.py --list > evidence/cases.txt
+python3 verify.py --all > evidence/verify.stdout 2> evidence/verify.stderr
+printf '%s\n' "$?" > evidence/verify.exit
+mv report.json depth.csv evidence/
+python3 -I -B tests/frame_probe.py > evidence/probe.stdout 2> evidence/probe.stderr
+printf '%s\n' "$?" > evidence/probe.exit
+
+Trial replay: a fresh copy of starter/ overlaid with trial/engine.py,
+trial/test.py and trial/notes.md. Run from this copy with the two streams
+redirected to trial/replay.stdout and trial/replay.stderr in the package.
+python3 -B test.py
+Exit status saved in trial/replay.exit. unittest writes progress to stderr.
+For exact run inputs and all component exit codes see evidence/report.json.

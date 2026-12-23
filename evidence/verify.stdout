@@ -1,0 +1,7 @@
+Linux / Python 3.12.16 | frozen OK | 50 cases
+starter: 4/50 | first=mutual_10000 | blockers=B1,B2,B3 | total=n/a
+solution: 50/50 | first=- | blockers=- | total=100.00
+mutant: 36/50 | first=closure_throw_10000 | blockers=B1,B3 | total=n/a
+trial: 50/50 | first=- | blockers=- | total=100.00
+checks: {"baseline_incomplete": true, "baseline_preserved": true, "frozen_unchanged": true, "legacy_semantics": true, "mutant_detected": true, "reference": true}
+report.json depth.csv | exit 0

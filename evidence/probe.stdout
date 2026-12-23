@@ -1,0 +1,7 @@
+optimize True READs 20001 observed_peak 1
+optimize False READs 20001 observed_peak 10002
+optimize True entries 501 depth 1 traced_peak_bytes 7552
+optimize True entries 10001 depth 1 traced_peak_bytes 7576
+optimize True entries 200000 depth 1 traced_peak_bytes 7568
+optimize False entries 501 depth 502 traced_peak_bytes 145392
+optimize False entries 10001 depth 10002 traced_peak_bytes 2962344
